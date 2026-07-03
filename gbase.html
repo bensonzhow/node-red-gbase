@@ -35,7 +35,10 @@
 
 <script type="text/javascript">
     RED.nodes.registerType("zgbaseodbcdb", {
-        category: "config",
+        category: "zutils",
+        icon: "gbase.png",
+        inputs:1,
+        outputs:1,
         defaults: {
             name: { value: "" },
             dsn: { value: "testdb", required: false },
