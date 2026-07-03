@@ -1,0 +1,37 @@
+{
+  "name": "node-red-gbase",
+  "version": "0.0.1",
+  "description": "Node-RED GBase database node based on ODBC.",
+  "main": "gbase.js",
+  "scripts": {
+    "test": "node --check gbase.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bensonzhow/node-red-gbase.git"
+  },
+  "keywords": [
+    "node-red",
+    "gbase",
+    "odbc",
+    "sql"
+  ],
+  "author": "benson.zhows@gmail.com",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/bensonzhow/node-red-gbase#issues"
+  },
+  "homepage": "https://github.com/bensonzhow/node-red-gbase#readme",
+  "engines": {
+    "node": ">=20"
+  },
+  "node-red": {
+    "version": ">=1.3",
+    "nodes": {
+      "gbase": "gbase.js"
+    }
+  },
+  "dependencies": {
+    "odbc": "^2.5.0"
+  }
+}
