@@ -2,10 +2,12 @@
 
 Node-RED nodes for querying GBase through a Windows/System ODBC DSN.
 
+![node-red-zudp](images/image.png)
+
 ## Nodes
 
-- `zgbaseodbcdb`: GBase ODBC DSN configuration.
-- `zgbaseodbc`: query node.
+- `zgbaseodbcdb`: GBase ODBC DSN query node. It can be wired directly in a flow.
+- `zgbaseodbc`: query node kept for compatibility with the earlier split config/query shape.
 
 The runtime follows the same basic pattern as a direct `odbc` test script:
 
@@ -32,6 +34,14 @@ Example with your DSN:
 
 ```js
 msg.gbaseConfig = { dsn: "testdb" };
+msg.query = "select tabid,tabname from systables where tabid < ?";
+msg.payload = [10];
+return msg;
+```
+
+If the `zgbaseodbcdb` node already has `DSN=testdb` configured, the function can be just:
+
+```js
 msg.query = "select tabid,tabname from systables where tabid < ?";
 msg.payload = [10];
 return msg;

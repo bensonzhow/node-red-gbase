@@ -8,6 +8,30 @@ module.exports = function (RED) {
         return message.split("\n")[0];
     }
 
+    function maskConnectionString(connectionString) {
+        return String(connectionString || "").replace(/(PWD|PASSWORD)=([^;]*)/ig, "$1=***");
+    }
+
+    function formatOdbcError(err, connectionConfig) {
+        const parts = [shortError(err)];
+        if (err && Array.isArray(err.odbcErrors) && err.odbcErrors.length > 0) {
+            err.odbcErrors.forEach(function (odbcError) {
+                const detail = [
+                    odbcError.state ? `state=${odbcError.state}` : "",
+                    odbcError.code !== undefined ? `code=${odbcError.code}` : "",
+                    odbcError.message || ""
+                ].filter(Boolean).join(" ");
+                if (detail) {
+                    parts.push(detail);
+                }
+            });
+        }
+        if (connectionConfig && connectionConfig.connectionString) {
+            parts.push(`connectionString=${maskConnectionString(connectionConfig.connectionString)}`);
+        }
+        return parts.join(" | ");
+    }
+
     function toNumber(value, fallback) {
         const parsed = parseInt(value, 10);
         return Number.isFinite(parsed) ? parsed : fallback;
@@ -49,7 +73,7 @@ module.exports = function (RED) {
         }
 
         return {
-            connectionString: parts.join(";") + ";",
+            connectionString: parts.join(";"),
             connectionTimeout: toNumber(config.connectionTimeout || node.connectiontimeout, 10),
             loginTimeout: toNumber(config.loginTimeout || node.logintimeout, 10)
         };
@@ -190,16 +214,55 @@ module.exports = function (RED) {
 
     function ZGBaseDatabaseNode(n) {
         RED.nodes.createNode(this, n);
-        this.name = n.name;
-        this.dsn = n.dsn || "";
-        this.connectionstring = n.connectionstring || "";
-        this.extra = n.extra || "";
-        this.connectiontimeout = toNumber(n.connectiontimeout, 10);
-        this.logintimeout = toNumber(n.logintimeout, 10);
+        const node = this;
 
-        this.getConnectionConfig = function (msg) {
+        node.name = n.name;
+        node.dsn = n.dsn || "";
+        node.connectionstring = n.connectionstring || "";
+        node.extra = n.extra || "";
+        node.connectiontimeout = toNumber(n.connectiontimeout, 10);
+        node.logintimeout = toNumber(n.logintimeout, 10);
+        node.query = n.query || "";
+        node.usequery = n.usequery;
+        node.resultaction = n.resultaction || "single";
+        node.resultlimit = n.resultlimit || 100;
+
+        node.getConnectionConfig = function (msg) {
             return buildConnectionConfig(this, pickDynamicConfig(msg));
         };
+
+        node.on("input", async function (msg, send, done) {
+            send = send || function () { node.send.apply(node, arguments); };
+
+            const sql = (node.usequery || (!msg.query && !msg.topic)) ? node.query : (msg.query || msg.topic);
+            if (typeof sql !== "string" || !sql.trim()) {
+                const err = new Error("msg.query/msg.topic must be a SQL string.");
+                node.status({ fill: "red", shape: "ring", text: "missing sql" });
+                node.error(err, msg);
+                if (done) { done(err); }
+                return;
+            }
+
+            let connectionConfig;
+            try {
+                node.status({ fill: "blue", shape: "dot", text: "running" });
+                connectionConfig = node.getConnectionConfig(msg);
+                const result = await executeStatement(connectionConfig, sql, msg);
+                sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, send);
+                node.status({ fill: "green", shape: "dot", text: "ok" });
+                if (done) { done(); }
+            } catch (err) {
+                const message = formatOdbcError(err, connectionConfig);
+                const detailedError = new Error(message);
+                node.status({ fill: "red", shape: "ring", text: message });
+                node.error(detailedError, msg);
+                if (done) { done(); }
+            }
+        });
+
+        node.on("close", function () {
+            node.status({});
+        });
     }
 
     RED.nodes.registerType("zgbaseodbcdb", ZGBaseDatabaseNode, {
@@ -232,6 +295,7 @@ module.exports = function (RED) {
                 return;
             }
 
+            let connectionConfig;
             try {
                 node.status({ fill: "blue", shape: "dot", text: "running" });
 
@@ -251,16 +315,18 @@ module.exports = function (RED) {
                     }
                 };
 
-                const result = await executeStatement(configNode.getConnectionConfig(msg), sql, msg);
+                connectionConfig = configNode.getConnectionConfig(msg);
+                const result = await executeStatement(connectionConfig, sql, msg);
                 sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, send);
 
                 node.status({ fill: "green", shape: "dot", text: "ok" });
                 if (done) { done(); }
             } catch (err) {
-                const message = shortError(err);
+                const message = formatOdbcError(err, connectionConfig);
+                const detailedError = new Error(message);
                 node.status({ fill: "red", shape: "ring", text: message });
-                node.error(err, msg);
-                if (done) { done(err); }
+                node.error(detailedError, msg);
+                if (done) { done(); }
             }
         });
 
