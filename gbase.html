@@ -52,6 +52,10 @@
         <label for="node-input-resultlimit"><i class="fa fa-bars"></i> Rows/msg</label>
         <input type="number" id="node-input-resultlimit" style="width: 80px;">
     </div>
+    <div class="form-row">
+        <input type="checkbox" id="node-input-uppercaseresultkeys" style="display: inline-block; width: auto; vertical-align: top;">
+        <label for="node-input-uppercaseresultkeys" style="width: 80%;">uppercase result field names</label>
+    </div>
 </script>
 
 <script type="text/javascript">
@@ -72,7 +76,8 @@
             usequery: { value: false },
             query: { value: "" },
             resultaction: { value: "single" },
-            resultlimit: { value: 100, validate: RED.validators.number() }
+            resultlimit: { value: 100, validate: RED.validators.number() },
+            uppercaseresultkeys: { value: true }
         },
         credentials: {
             user: { type: "text" },
@@ -117,6 +122,10 @@
         <label for="node-input-resultlimit"><i class="fa fa-bars"></i> Rows/msg</label>
         <input type="number" id="node-input-resultlimit" style="width: 80px;">
     </div>
+    <div class="form-row">
+        <input type="checkbox" id="node-input-uppercaseresultkeys" style="display: inline-block; width: auto; vertical-align: top;">
+        <label for="node-input-uppercaseresultkeys" style="width: 80%;">uppercase result field names</label>
+    </div>
 </script>
 
 <script type="text/javascript">
@@ -129,7 +138,8 @@
             usequery: { value: false },
             query: { value: "" },
             resultaction: { value: "single" },
-            resultlimit: { value: 100, validate: RED.validators.number() }
+            resultlimit: { value: 100, validate: RED.validators.number() },
+            uppercaseresultkeys: { value: true }
         },
         inputs: 1,
         outputs: 1,

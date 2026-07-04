@@ -29,7 +29,69 @@ module.exports = function (RED) {
         if (connectionConfig && connectionConfig.connectionString) {
             parts.push(`connectionString=${maskConnectionString(connectionConfig.connectionString)}`);
         }
+        if (err && err.gbaseFallbackSql) {
+            parts.push(`fallbackSql=${err.gbaseFallbackSql}`);
+        }
         return parts.join(" | ");
+    }
+
+    function describeBindParams(params) {
+        if (!Array.isArray(params) || params.length === 0) {
+            return "none";
+        }
+        return params.map(function (value, index) {
+            if (value === null) {
+                return `${index + 1}:null`;
+            }
+            if (value === undefined) {
+                return `${index + 1}:undefined`;
+            }
+            if (value instanceof Date) {
+                return `${index + 1}:Date`;
+            }
+            if (Buffer.isBuffer(value)) {
+                return `${index + 1}:Buffer`;
+            }
+            if (Number.isNaN(value)) {
+                return `${index + 1}:NaN`;
+            }
+            return `${index + 1}:${typeof value}`;
+        }).join(",");
+    }
+
+    function describeStringParamLengths(params) {
+        if (!Array.isArray(params) || params.length === 0) {
+            return "none";
+        }
+        const lengths = params.map(function (value, index) {
+            if (typeof value !== "string") {
+                return null;
+            }
+            return `${index + 1}:${value.length}`;
+        }).filter(Boolean);
+        return lengths.length > 0 ? lengths.join(",") : "none";
+    }
+
+    function isBindTypeError(err) {
+        const message = String(err && err.message ? err.message : err);
+        if (/Error binding parameters|Invalid application buffer type|HY003/i.test(message)) {
+            return true;
+        }
+        return !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
+            return String(odbcError.state || "").toUpperCase() === "HY003" ||
+                /Invalid application buffer type/i.test(String(odbcError.message || ""));
+        }));
+    }
+
+    function isExecuteInlineFallbackError(err) {
+        const message = String(err && err.message ? err.message : err);
+        if (/Error executing the statement|String data right truncation|22001/i.test(message)) {
+            return true;
+        }
+        return !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
+            return String(odbcError.state || "").toUpperCase() === "22001" ||
+                /String data right truncation/i.test(String(odbcError.message || ""));
+        }));
     }
 
     function toNumber(value, fallback) {
@@ -86,6 +148,69 @@ module.exports = function (RED) {
         return value;
     }
 
+    function padNumber(value, length) {
+        return String(value).padStart(length, "0");
+    }
+
+    function formatDate(value) {
+        return [
+            value.getFullYear(),
+            padNumber(value.getMonth() + 1, 2),
+            padNumber(value.getDate(), 2)
+        ].join("-") + " " + [
+            padNumber(value.getHours(), 2),
+            padNumber(value.getMinutes(), 2),
+            padNumber(value.getSeconds(), 2)
+        ].join(":") + "." + padNumber(value.getMilliseconds(), 3);
+    }
+
+    function normalizeBindValue(value) {
+        const bindValue = getBindValue(value);
+        if (bindValue === undefined) {
+            return null;
+        }
+        if (typeof bindValue === "number" && Number.isNaN(bindValue)) {
+            return null;
+        }
+        if (typeof bindValue === "boolean") {
+            return bindValue ? 1 : 0;
+        }
+        if (typeof bindValue === "bigint") {
+            return bindValue.toString();
+        }
+        if (bindValue instanceof Date) {
+            return formatDate(bindValue);
+        }
+        if (Buffer.isBuffer(bindValue)) {
+            return bindValue;
+        }
+        if (bindValue && typeof bindValue === "object") {
+            return JSON.stringify(bindValue);
+        }
+        return bindValue;
+    }
+
+    function normalizeBindParams(params) {
+        return Array.isArray(params) ? params.map(normalizeBindValue) : [];
+    }
+
+    function sqlLiteral(value) {
+        const normalized = normalizeBindValue(value);
+        if (normalized === null || normalized === undefined) {
+            return "NULL";
+        }
+        if (typeof normalized === "number") {
+            return Number.isFinite(normalized) ? String(normalized) : "NULL";
+        }
+        if (typeof normalized === "boolean") {
+            return normalized ? "1" : "0";
+        }
+        if (Buffer.isBuffer(normalized)) {
+            return `X'${normalized.toString("hex")}'`;
+        }
+        return `'${String(normalized).replace(/'/g, "''")}'`;
+    }
+
     function normalizeBindVars(bindVars) {
         if (!bindVars) {
             return bindVars;
@@ -105,14 +230,14 @@ module.exports = function (RED) {
             if (Array.isArray(source)) {
                 const index = parseInt(key, 10) - 1;
                 if (index >= 0 && index < source.length) {
-                    params.push(getBindValue(source[index]));
+                    params.push(normalizeBindValue(source[index]));
                     return "?";
                 }
                 return text;
             }
 
             if (source && Object.prototype.hasOwnProperty.call(source, key)) {
-                params.push(getBindValue(source[key]));
+                params.push(normalizeBindValue(source[key]));
                 return "?";
             }
 
@@ -120,13 +245,133 @@ module.exports = function (RED) {
         });
     }
 
+    function hasQuestionParams(sql) {
+        let inSingleQuote = false;
+        let inDoubleQuote = false;
+
+        for (let index = 0; index < sql.length; index += 1) {
+            const char = sql[index];
+            if (char === "'" && !inDoubleQuote) {
+                inSingleQuote = !inSingleQuote;
+                continue;
+            }
+            if (char === "\"" && !inSingleQuote) {
+                inDoubleQuote = !inDoubleQuote;
+                continue;
+            }
+            if (char === "?" && !inSingleQuote && !inDoubleQuote) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    function inlineQuestionParams(sql, params) {
+        let inSingleQuote = false;
+        let inDoubleQuote = false;
+        let paramIndex = 0;
+        let result = "";
+
+        for (let index = 0; index < sql.length; index += 1) {
+            const char = sql[index];
+            if (char === "'" && !inDoubleQuote) {
+                inSingleQuote = !inSingleQuote;
+                result += char;
+                continue;
+            }
+            if (char === "\"" && !inSingleQuote) {
+                inDoubleQuote = !inDoubleQuote;
+                result += char;
+                continue;
+            }
+            if (char === "?" && !inSingleQuote && !inDoubleQuote && paramIndex < params.length) {
+                result += sqlLiteral(params[paramIndex]);
+                paramIndex += 1;
+                continue;
+            }
+            result += char;
+        }
+
+        if (paramIndex !== params.length) {
+            throw new Error(`SQL placeholder count does not match parameter count: ${paramIndex}/${params.length}`);
+        }
+
+        return result;
+    }
+
+    function clearGbaseDebugFields(msg) {
+        delete msg.gbaseBindParams;
+        delete msg.gbaseBindParamTypes;
+        delete msg.gbaseStringParamLengths;
+        delete msg.gbaseBindFallback;
+        delete msg.gbaseExecuteFallback;
+        delete msg.gbaseBindFallbackSql;
+        delete msg.gbaseSqlTransformed;
+        delete msg.gbaseOriginalSql;
+        delete msg.gbasePreparedSql;
+        delete msg.gbaseMultiStatementCount;
+    }
+
+    function normalizeOracleSql(sql, msg) {
+        const trimmedSql = String(sql || "").trim().replace(/;$/, "");
+        if (!/^INSERT\s+ALL\s+INTO\s+/i.test(trimmedSql)) {
+            return trimmedSql;
+        }
+        if (!/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i.test(trimmedSql)) {
+            return trimmedSql;
+        }
+
+        const insertSql = trimmedSql
+            .replace(/^INSERT\s+ALL\s+INTO\s+/i, "INSERT INTO ")
+            .replace(/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i, "");
+
+        if (insertSql !== trimmedSql) {
+            msg.gbaseSqlTransformed = true;
+            msg.gbaseOriginalSql = trimmedSql;
+            msg.gbasePreparedSql = insertSql;
+        }
+
+        return insertSql;
+    }
+
+    function splitOracleInsertAll(sql, msg) {
+        const trimmedSql = String(sql || "").trim().replace(/;$/, "");
+        if (!/^INSERT\s+ALL\s+INTO\s+/i.test(trimmedSql) || !/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i.test(trimmedSql)) {
+            return null;
+        }
+
+        const body = trimmedSql
+            .replace(/^INSERT\s+ALL\s+/i, "")
+            .replace(/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i, "")
+            .trim()
+            .replace(/^INTO\s+/i, "");
+        const clauses = body.split(/\s+INTO\s+/i).filter(function (clause) {
+            return clause.trim();
+        });
+
+        if (clauses.length <= 1) {
+            return null;
+        }
+
+        const insertSqls = clauses.map(function (clause) {
+            return "INSERT INTO " + clause.trim();
+        });
+        msg.gbaseSqlTransformed = true;
+        msg.gbaseOriginalSql = trimmedSql;
+        msg.gbasePreparedSql = insertSqls;
+        msg.gbaseMultiStatementCount = insertSqls.length;
+        return insertSqls;
+    }
+
     function prepareSql(sql, msg) {
-        const finalSql = String(sql || "").trim().replace(/;$/, "");
+        const finalSql = normalizeOracleSql(sql, msg);
         const bindVars = normalizeBindVars(msg.bindVars);
         const source = bindVars || msg.payload;
         const params = [];
+        const hasNamedParams = /(^|[^:]):[A-Za-z0-9_]+/.test(finalSql);
 
-        if (source && typeof source === "object" && /(^|[^:]):[A-Za-z0-9_]+/.test(finalSql)) {
+        if (source && typeof source === "object" && hasNamedParams) {
             return {
                 sql: replaceNamedParams(finalSql, source, params),
                 params
@@ -136,29 +381,131 @@ module.exports = function (RED) {
         if (bindVars) {
             return {
                 sql: finalSql,
-                params: Array.isArray(bindVars) ? bindVars : Object.keys(bindVars).map(function (key) { return bindVars[key]; })
+                params: Array.isArray(bindVars) ? normalizeBindParams(bindVars) : Object.keys(bindVars).map(function (key) { return normalizeBindValue(bindVars[key]); })
             };
         }
 
         return {
             sql: finalSql,
-            params: Array.isArray(msg.payload) ? msg.payload : []
+            params: Array.isArray(msg.payload) && hasQuestionParams(finalSql) ? normalizeBindParams(msg.payload) : []
         };
+    }
+
+    function prepareSqlList(sql, msg) {
+        const sqlList = splitOracleInsertAll(sql, msg);
+        if (!sqlList) {
+            return [prepareSql(sql, msg)];
+        }
+        return sqlList.map(function (statementSql) {
+            return prepareSql(statementSql, msg);
+        });
     }
 
     async function executeStatement(connectionConfig, sql, msg) {
         let connection;
         let statement;
-        const prepared = prepareSql(sql, msg);
+        clearGbaseDebugFields(msg);
+        const preparedList = prepareSqlList(sql, msg);
+        msg.gbasePreparedSql = msg.gbasePreparedSql || (preparedList.length === 1 ? preparedList[0].sql : preparedList.map(function (prepared) {
+            return prepared.sql;
+        }));
 
         try {
             connection = await odbc.connect(connectionConfig);
-            statement = await connection.createStatement();
-            await statement.prepare(prepared.sql);
-            if (prepared.params.length > 0) {
-                await statement.bind(prepared.params);
+            const allBindParams = [];
+            const results = [];
+            let rowsAffected = 0;
+
+            for (let index = 0; index < preparedList.length; index += 1) {
+                const prepared = preparedList[index];
+                statement = await connection.createStatement();
+                await statement.prepare(prepared.sql);
+                const bindParams = normalizeBindParams(prepared.params);
+                allBindParams.push(...bindParams);
+                msg.gbaseBindParams = allBindParams;
+                msg.gbaseBindParamTypes = describeBindParams(allBindParams);
+                msg.gbaseStringParamLengths = describeStringParamLengths(allBindParams);
+
+                if (bindParams.length > 0) {
+                    try {
+                        await statement.bind(bindParams);
+                    } catch (err) {
+                        if (!isBindTypeError(err)) {
+                            throw err;
+                        }
+                        try {
+                            await statement.close();
+                        } catch (closeErr) {
+                            // Ignore close errors before fallback execution.
+                        }
+                        statement = null;
+                        const fallbackSql = inlineQuestionParams(prepared.sql, bindParams);
+                        msg.gbaseBindFallback = true;
+                        msg.gbaseBindFallbackSql = fallbackSql;
+                        try {
+                            const fallbackResult = await connection.query(fallbackSql);
+                            results.push(fallbackResult);
+                            if (fallbackResult && typeof fallbackResult.count === "number") {
+                                rowsAffected += fallbackResult.count;
+                            }
+                            continue;
+                        } catch (fallbackErr) {
+                            fallbackErr.gbaseFallbackSql = fallbackSql;
+                            throw fallbackErr;
+                        }
+                    }
+                }
+
+                let result;
+                try {
+                    result = await statement.execute();
+                } catch (err) {
+                    if (bindParams.length === 0 || !isExecuteInlineFallbackError(err)) {
+                        throw err;
+                    }
+                    try {
+                        await statement.close();
+                    } catch (closeErr) {
+                        // Ignore close errors before execute fallback.
+                    }
+                    statement = null;
+                    const fallbackSql = inlineQuestionParams(prepared.sql, bindParams);
+                    msg.gbaseExecuteFallback = true;
+                    msg.gbaseBindFallbackSql = fallbackSql;
+                    try {
+                        result = await connection.query(fallbackSql);
+                    } catch (fallbackErr) {
+                        fallbackErr.gbaseFallbackSql = fallbackSql;
+                        throw fallbackErr;
+                    }
+                }
+
+                results.push(result);
+                if (result && typeof result.count === "number") {
+                    rowsAffected += result.count;
+                }
+                if (statement) {
+                    await statement.close();
+                    statement = null;
+                }
             }
-            return await statement.execute();
+
+            msg.gbaseBindParams = allBindParams;
+            msg.gbaseBindParamTypes = describeBindParams(allBindParams);
+            msg.gbaseStringParamLengths = describeStringParamLengths(allBindParams);
+
+            if (results.length === 1) {
+                return results[0];
+            }
+            const combinedRows = [];
+            results.forEach(function (result) {
+                if (Array.isArray(result)) {
+                    combinedRows.push(...result);
+                }
+            });
+            combinedRows.count = rowsAffected;
+            combinedRows.results = results;
+            return combinedRows;
         } finally {
             if (statement) {
                 try {
@@ -173,8 +520,39 @@ module.exports = function (RED) {
         }
     }
 
-    function sendResult(RED, msg, result, resultAction, resultLimit, send) {
-        const rows = Array.isArray(result) ? result : [];
+    function normalizeRowKeys(row, uppercaseKeys) {
+        if (!uppercaseKeys || !row || typeof row !== "object" || Array.isArray(row)) {
+            return row;
+        }
+
+        const normalized = {};
+        Object.keys(row).forEach(function (key) {
+            normalized[key.toUpperCase()] = row[key];
+        });
+        return normalized;
+    }
+
+    function normalizeMetadata(columns, uppercaseKeys) {
+        if (!uppercaseKeys || !Array.isArray(columns)) {
+            return columns;
+        }
+
+        return columns.map(function (column) {
+            if (!column || typeof column !== "object") {
+                return column;
+            }
+            const normalized = Object.assign({}, column);
+            if (normalized.name) {
+                normalized.name = String(normalized.name).toUpperCase();
+            }
+            return normalized;
+        });
+    }
+
+    function sendResult(RED, msg, result, resultAction, resultLimit, uppercaseKeys, send) {
+        const rows = Array.isArray(result) ? result.map(function (row) {
+            return normalizeRowKeys(row, uppercaseKeys);
+        }) : [];
         const action = resultAction || "single";
         const limit = toNumber(resultLimit, 100) || 100;
 
@@ -185,7 +563,7 @@ module.exports = function (RED) {
         if (action === "single-meta") {
             msg.payload = {
                 rowsAffected: result && Object.prototype.hasOwnProperty.call(result, "count") ? result.count : undefined,
-                metaData: result ? result.columns : undefined,
+                metaData: result ? normalizeMetadata(result.columns, uppercaseKeys) : undefined,
                 parameters: result ? result.parameters : undefined,
                 rows: rows
             };
@@ -226,6 +604,7 @@ module.exports = function (RED) {
         node.usequery = n.usequery;
         node.resultaction = n.resultaction || "single";
         node.resultlimit = n.resultlimit || 100;
+        node.uppercaseresultkeys = n.uppercaseresultkeys !== false;
 
         node.getConnectionConfig = function (msg) {
             return buildConnectionConfig(this, pickDynamicConfig(msg));
@@ -248,7 +627,8 @@ module.exports = function (RED) {
                 node.status({ fill: "blue", shape: "dot", text: "running" });
                 connectionConfig = node.getConnectionConfig(msg);
                 const result = await executeStatement(connectionConfig, sql, msg);
-                sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, send);
+                const uppercaseKeys = msg.uppercaseResultKeys !== undefined ? !!msg.uppercaseResultKeys : node.uppercaseresultkeys;
+                sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, uppercaseKeys, send);
                 node.status({ fill: "green", shape: "dot", text: "ok" });
                 if (done) { done(); }
             } catch (err) {
@@ -282,6 +662,7 @@ module.exports = function (RED) {
         node.usequery = n.usequery;
         node.resultaction = n.resultaction || "single";
         node.resultlimit = n.resultlimit || 100;
+        node.uppercaseresultkeys = n.uppercaseresultkeys !== false;
 
         node.on("input", async function (msg, send, done) {
             send = send || function () { node.send.apply(node, arguments); };
@@ -317,7 +698,8 @@ module.exports = function (RED) {
 
                 connectionConfig = configNode.getConnectionConfig(msg);
                 const result = await executeStatement(connectionConfig, sql, msg);
-                sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, send);
+                const uppercaseKeys = msg.uppercaseResultKeys !== undefined ? !!msg.uppercaseResultKeys : node.uppercaseresultkeys;
+                sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, uppercaseKeys, send);
 
                 node.status({ fill: "green", shape: "dot", text: "ok" });
                 if (done) { done(); }
