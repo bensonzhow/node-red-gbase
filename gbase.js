@@ -1,7 +1,32 @@
 module.exports = function (RED) {
     "use strict";
 
-    const odbc = require("odbc");
+    let odbc;
+    let odbcLoadError;
+
+    function safeRequireOdbc() {
+        try {
+            return require("odbc");
+        } catch (err) {
+            odbcLoadError = err;
+            return null;
+        }
+    }
+
+    odbc = safeRequireOdbc();
+
+    function ensureOdbcAvailable() {
+        if (odbc) {
+            return;
+        }
+
+        const detail = odbcLoadError && odbcLoadError.message ? odbcLoadError.message : odbcLoadError;
+        throw new Error(
+            "GBase ODBC dependency is not available. " +
+            "Please install or rebuild the odbc package with the same Node.js runtime used by Node-RED. " +
+            "Original error: " + String(detail || "unknown")
+        );
+    }
 
     function shortError(err) {
         const message = String(err && err.message ? err.message : err);
@@ -32,7 +57,25 @@ module.exports = function (RED) {
         if (err && err.gbaseFallbackSql) {
             parts.push(`fallbackSql=${err.gbaseFallbackSql}`);
         }
+        if (isRestrictedResultTypeError(err)) {
+            parts.push(
+                "hint=GBase ODBC rejected a result column type. " +
+                "Cast DECIMAL/NUMERIC/DATE/BLOB columns to CHAR/VARCHAR in the SELECT list, or omit unsupported columns."
+            );
+        }
         return parts.join(" | ");
+    }
+
+    function isRestrictedResultTypeError(err) {
+        const message = String(err && err.message ? err.message : err);
+        if (/Restricted data type attribute violation|Error retrieving the result set|07006/i.test(message)) {
+            return true;
+        }
+        return !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
+            return String(odbcError.state || "").toUpperCase() === "07006" ||
+                String(odbcError.code) === "-11013" ||
+                /Restricted data type attribute violation/i.test(String(odbcError.message || ""));
+        }));
     }
 
     function describeBindParams(params) {
@@ -404,6 +447,7 @@ module.exports = function (RED) {
     async function executeStatement(connectionConfig, sql, msg) {
         let connection;
         let statement;
+        ensureOdbcAvailable();
         clearGbaseDebugFields(msg);
         const preparedList = prepareSqlList(sql, msg);
         msg.gbasePreparedSql = msg.gbasePreparedSql || (preparedList.length === 1 ? preparedList[0].sql : preparedList.map(function (prepared) {
@@ -520,14 +564,28 @@ module.exports = function (RED) {
         }
     }
 
+    function normalizeResultValue(value) {
+        if (value instanceof ArrayBuffer) {
+            return Buffer.from(value);
+        }
+        if (ArrayBuffer.isView(value) && !Buffer.isBuffer(value)) {
+            return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        }
+        return value;
+    }
+
     function normalizeRowKeys(row, uppercaseKeys) {
-        if (!uppercaseKeys || !row || typeof row !== "object" || Array.isArray(row)) {
+        if (!row || typeof row !== "object") {
             return row;
+        }
+        if (Array.isArray(row)) {
+            return row.map(normalizeResultValue);
         }
 
         const normalized = {};
         Object.keys(row).forEach(function (key) {
-            normalized[key.toUpperCase()] = row[key];
+            const normalizedKey = uppercaseKeys ? key.toUpperCase() : key;
+            normalized[normalizedKey] = normalizeResultValue(row[key]);
         });
         return normalized;
     }
