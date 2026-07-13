@@ -1,6 +1,6 @@
 {
   "name": "node-red-gbase",
-  "version": "0.0.9",
+  "version": "0.1.0",
   "description": "Node-RED GBase database node based on ODBC.",
   "main": "gbase.js",
   "scripts": {
