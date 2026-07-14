@@ -63,18 +63,34 @@ module.exports = function (RED) {
                 "Cast DECIMAL/NUMERIC/DATE/BLOB columns to CHAR/VARCHAR in the SELECT list, or omit unsupported columns."
             );
         }
+        if (isInvalidLargeObjectError(err)) {
+            parts.push(
+                "hint=The target column is a smart-large-object BLOB that expects an LO locator, not raw Buffer bytes. " +
+                "Use a BYTE/VARBINARY-compatible column for direct ODBC Buffer binding, or write the BLOB through GBase LO APIs."
+            );
+        }
         return parts.join(" | ");
+    }
+
+    function isInvalidLargeObjectError(err) {
+        const message = String(err && err.message ? err.message : err);
+        return /blob_?recv.*invalid LO|received an invalid LO/i.test(message) ||
+            !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
+                return /blob_?recv.*invalid LO|received an invalid LO/i.test(String(odbcError.message || ""));
+            }));
     }
 
     function isRestrictedResultTypeError(err) {
         const message = String(err && err.message ? err.message : err);
-        if (/Restricted data type attribute violation|Error retrieving the result set|07006/i.test(message)) {
+        if (/Restricted data type attribute violation|Error retrieving the result set|SQL data type out of range|07006|HY004|-11064/i.test(message)) {
             return true;
         }
         return !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
             return String(odbcError.state || "").toUpperCase() === "07006" ||
+                String(odbcError.state || "").toUpperCase() === "HY004" ||
                 String(odbcError.code) === "-11013" ||
-                /Restricted data type attribute violation/i.test(String(odbcError.message || ""));
+                String(odbcError.code) === "-11064" ||
+                /Restricted data type attribute violation|SQL data type out of range/i.test(String(odbcError.message || ""));
         }));
     }
 
@@ -128,7 +144,7 @@ module.exports = function (RED) {
 
     function isExecuteInlineFallbackError(err) {
         const message = String(err && err.message ? err.message : err);
-        if (/Error executing the statement|String data right truncation|22001/i.test(message)) {
+        if (/String data right truncation|22001/i.test(message)) {
             return true;
         }
         return !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
@@ -137,9 +153,25 @@ module.exports = function (RED) {
         }));
     }
 
+    function hasBinaryBindParam(params) {
+        return Array.isArray(params) && params.some(function (value) {
+            return Buffer.isBuffer(value);
+        });
+    }
+
     function toNumber(value, fallback) {
         const parsed = parseInt(value, 10);
         return Number.isFinite(parsed) ? parsed : fallback;
+    }
+
+    function toBoolean(value, fallback) {
+        if (value === undefined || value === null || value === "") {
+            return fallback;
+        }
+        if (typeof value === "string") {
+            return /^(true|1|yes|on)$/i.test(value);
+        }
+        return !!value;
     }
 
     function pickDynamicConfig(msg) {
@@ -181,6 +213,13 @@ module.exports = function (RED) {
             connectionString: parts.join(";"),
             connectionTimeout: toNumber(config.connectionTimeout || node.connectiontimeout, 10),
             loginTimeout: toNumber(config.loginTimeout || node.logintimeout, 10)
+        };
+    }
+
+    function buildExecutionOptions(dynamicConfig) {
+        const config = dynamicConfig || {};
+        return {
+            supportsInsertAll: toBoolean(config.supportsInsertAll, false)
         };
     }
 
@@ -354,31 +393,90 @@ module.exports = function (RED) {
         delete msg.gbaseOriginalSql;
         delete msg.gbasePreparedSql;
         delete msg.gbaseMultiStatementCount;
+        delete msg.gbaseInsertAllMode;
     }
 
-    function normalizeOracleSql(sql, msg) {
-        const trimmedSql = String(sql || "").trim().replace(/;$/, "");
-        if (!/^INSERT\s+ALL\s+INTO\s+/i.test(trimmedSql)) {
-            return trimmedSql;
-        }
-        if (!/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i.test(trimmedSql)) {
-            return trimmedSql;
-        }
+    function findSqlKeyword(sql, keyword, startIndex) {
+        let depth = 0;
+        let inSingleQuote = false;
+        let inDoubleQuote = false;
+        const upperKeyword = keyword.toUpperCase();
 
-        const insertSql = trimmedSql
-            .replace(/^INSERT\s+ALL\s+INTO\s+/i, "INSERT INTO ")
-            .replace(/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i, "");
-
-        if (insertSql !== trimmedSql) {
-            msg.gbaseSqlTransformed = true;
-            msg.gbaseOriginalSql = trimmedSql;
-            msg.gbasePreparedSql = insertSql;
+        for (let index = startIndex || 0; index <= sql.length - keyword.length; index += 1) {
+            const char = sql[index];
+            const next = sql[index + 1];
+            if (char === "'" && !inDoubleQuote) {
+                if (inSingleQuote && next === "'") {
+                    index += 1;
+                    continue;
+                }
+                inSingleQuote = !inSingleQuote;
+                continue;
+            }
+            if (char === '"' && !inSingleQuote) {
+                if (inDoubleQuote && next === '"') {
+                    index += 1;
+                    continue;
+                }
+                inDoubleQuote = !inDoubleQuote;
+                continue;
+            }
+            if (inSingleQuote || inDoubleQuote) {
+                continue;
+            }
+            if (char === "(") {
+                depth += 1;
+                continue;
+            }
+            if (char === ")") {
+                depth -= 1;
+                continue;
+            }
+            if (depth === 0 && sql.slice(index, index + keyword.length).toUpperCase() === upperKeyword) {
+                const before = index === 0 ? " " : sql[index - 1];
+                const after = sql[index + keyword.length] || " ";
+                if (/\s/.test(before) && /\s|\(/.test(after)) {
+                    return index;
+                }
+            }
         }
-
-        return insertSql;
+        return -1;
     }
 
-    function splitOracleInsertAll(sql, msg) {
+    function readParenthesizedSql(sql, startIndex) {
+        let depth = 0;
+        let inSingleQuote = false;
+        let inDoubleQuote = false;
+        for (let index = startIndex; index < sql.length; index += 1) {
+            const char = sql[index];
+            const next = sql[index + 1];
+            if (char === "'" && !inDoubleQuote) {
+                if (inSingleQuote && next === "'") {
+                    index += 1;
+                    continue;
+                }
+                inSingleQuote = !inSingleQuote;
+            } else if (char === '"' && !inSingleQuote) {
+                if (inDoubleQuote && next === '"') {
+                    index += 1;
+                    continue;
+                }
+                inDoubleQuote = !inDoubleQuote;
+            } else if (!inSingleQuote && !inDoubleQuote) {
+                if (char === "(") {
+                    depth += 1;
+                } else if (char === ")") {
+                    depth -= 1;
+                    if (depth === 0) {
+                        return { content: sql.slice(startIndex + 1, index), endIndex: index + 1 };
+                    }
+                }
+            }
+        }
+        throw new Error("Invalid INSERT ALL: unclosed VALUES parenthesis.");
+    }
+
+    function parseOracleInsertAll(sql) {
         const trimmedSql = String(sql || "").trim().replace(/;$/, "");
         if (!/^INSERT\s+ALL\s+INTO\s+/i.test(trimmedSql) || !/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i.test(trimmedSql)) {
             return null;
@@ -387,28 +485,62 @@ module.exports = function (RED) {
         const body = trimmedSql
             .replace(/^INSERT\s+ALL\s+/i, "")
             .replace(/\s+SELECT\s+1\s+FROM\s+DUAL\s*$/i, "")
-            .trim()
-            .replace(/^INTO\s+/i, "");
-        const clauses = body.split(/\s+INTO\s+/i).filter(function (clause) {
-            return clause.trim();
+            .trim();
+        const clauses = [];
+        let position = 0;
+        while (position < body.length) {
+            const remainder = body.slice(position);
+            const intoMatch = remainder.match(/^\s*INTO\s+/i);
+            if (!intoMatch) {
+                throw new Error("Invalid INSERT ALL: expected INTO clause.");
+            }
+            const targetStart = position + intoMatch[0].length;
+            const valuesIndex = findSqlKeyword(body, "VALUES", targetStart);
+            if (valuesIndex < 0) {
+                throw new Error("Invalid INSERT ALL: expected VALUES clause.");
+            }
+            const target = body.slice(targetStart, valuesIndex).trim();
+            const openParen = body.indexOf("(", valuesIndex + 6);
+            if (openParen < 0 || body.slice(valuesIndex + 6, openParen).trim()) {
+                throw new Error("Invalid INSERT ALL: VALUES must be followed by parentheses.");
+            }
+            const values = readParenthesizedSql(body, openParen);
+            clauses.push({ target: target, values: values.content.trim() });
+            position = values.endIndex;
+        }
+        return { sql: trimmedSql, clauses: clauses };
+    }
+
+    function convertInsertAllToUnionSql(parsed, msg) {
+        const groups = [];
+        const groupByTarget = new Map();
+        parsed.clauses.forEach(function (clause) {
+            const key = clause.target.replace(/\s+/g, " ").trim().toUpperCase();
+            let group = groupByTarget.get(key);
+            if (!group) {
+                group = { target: clause.target, values: [] };
+                groupByTarget.set(key, group);
+                groups.push(group);
+            }
+            group.values.push(clause.values);
         });
 
-        if (clauses.length <= 1) {
-            return null;
-        }
-
-        const insertSqls = clauses.map(function (clause) {
-            return "INSERT INTO " + clause.trim();
+        const insertSqls = groups.map(function (group) {
+            const selects = group.values.map(function (values) {
+                return "SELECT " + values + " FROM systables WHERE tabid = 1";
+            });
+            return "INSERT INTO " + group.target + "\n" + selects.join("\nUNION ALL\n");
         });
         msg.gbaseSqlTransformed = true;
-        msg.gbaseOriginalSql = trimmedSql;
-        msg.gbasePreparedSql = insertSqls;
+        msg.gbaseInsertAllMode = "union-all";
+        msg.gbaseOriginalSql = parsed.sql;
+        msg.gbasePreparedSql = insertSqls.length === 1 ? insertSqls[0] : insertSqls;
         msg.gbaseMultiStatementCount = insertSqls.length;
         return insertSqls;
     }
 
     function prepareSql(sql, msg) {
-        const finalSql = normalizeOracleSql(sql, msg);
+        const finalSql = String(sql || "").trim().replace(/;$/, "");
         const bindVars = normalizeBindVars(msg.bindVars);
         const source = bindVars || msg.payload;
         const params = [];
@@ -434,28 +566,43 @@ module.exports = function (RED) {
         };
     }
 
-    function prepareSqlList(sql, msg) {
-        const sqlList = splitOracleInsertAll(sql, msg);
-        if (!sqlList) {
+    function prepareSqlList(sql, msg, executionOptions) {
+        executionOptions = executionOptions || {};
+        const parsed = parseOracleInsertAll(sql);
+        if (!parsed) {
             return [prepareSql(sql, msg)];
         }
+        if (executionOptions.supportsInsertAll) {
+            msg.gbaseInsertAllMode = "native";
+            msg.gbasePreparedSql = parsed.sql;
+            return [prepareSql(parsed.sql, msg)];
+        }
+        const sqlList = convertInsertAllToUnionSql(parsed, msg);
         return sqlList.map(function (statementSql) {
             return prepareSql(statementSql, msg);
         });
     }
 
-    async function executeStatement(connectionConfig, sql, msg) {
+    async function executeStatement(connectionConfig, sql, msg, executionOptions) {
         let connection;
         let statement;
+        let transactionStarted = false;
         ensureOdbcAvailable();
         clearGbaseDebugFields(msg);
-        const preparedList = prepareSqlList(sql, msg);
+        const preparedList = prepareSqlList(sql, msg, executionOptions);
         msg.gbasePreparedSql = msg.gbasePreparedSql || (preparedList.length === 1 ? preparedList[0].sql : preparedList.map(function (prepared) {
             return prepared.sql;
         }));
 
         try {
             connection = await odbc.connect(connectionConfig);
+            if (msg.gbaseInsertAllMode === "native") {
+                await connection.query("SET ENVIRONMENT SQLMODE 'ORACLE'");
+            }
+            if (preparedList.length > 1) {
+                await connection.beginTransaction();
+                transactionStarted = true;
+            }
             const allBindParams = [];
             const results = [];
             let rowsAffected = 0;
@@ -504,7 +651,9 @@ module.exports = function (RED) {
                 try {
                     result = await statement.execute();
                 } catch (err) {
-                    if (bindParams.length === 0 || !isExecuteInlineFallbackError(err)) {
+                    // Binary values must remain bound parameters. Turning a Buffer into an
+                    // X'...' SQL literal is not portable and is rejected by GBase/Informix.
+                    if (bindParams.length === 0 || hasBinaryBindParam(bindParams) || !isExecuteInlineFallbackError(err)) {
                         throw err;
                     }
                     try {
@@ -538,6 +687,11 @@ module.exports = function (RED) {
             msg.gbaseBindParamTypes = describeBindParams(allBindParams);
             msg.gbaseStringParamLengths = describeStringParamLengths(allBindParams);
 
+            if (transactionStarted) {
+                await connection.commit();
+                transactionStarted = false;
+            }
+
             if (results.length === 1) {
                 return results[0];
             }
@@ -550,6 +704,16 @@ module.exports = function (RED) {
             combinedRows.count = rowsAffected;
             combinedRows.results = results;
             return combinedRows;
+        } catch (err) {
+            if (transactionStarted && connection) {
+                try {
+                    await connection.rollback();
+                } catch (rollbackErr) {
+                    err.gbaseRollbackError = shortError(rollbackErr);
+                }
+                transactionStarted = false;
+            }
+            throw err;
         } finally {
             if (statement) {
                 try {
@@ -683,8 +847,9 @@ module.exports = function (RED) {
             let connectionConfig;
             try {
                 node.status({ fill: "blue", shape: "dot", text: "running" });
-                connectionConfig = node.getConnectionConfig(msg);
-                const result = await executeStatement(connectionConfig, sql, msg);
+                const dynamicConfig = pickDynamicConfig(msg);
+                connectionConfig = buildConnectionConfig(node, dynamicConfig);
+                const result = await executeStatement(connectionConfig, sql, msg, buildExecutionOptions(dynamicConfig));
                 const uppercaseKeys = msg.uppercaseResultKeys !== undefined ? !!msg.uppercaseResultKeys : node.uppercaseresultkeys;
                 sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, uppercaseKeys, send);
                 node.status({ fill: "green", shape: "dot", text: "ok" });
@@ -754,8 +919,9 @@ module.exports = function (RED) {
                     }
                 };
 
+                const dynamicConfig = pickDynamicConfig(msg);
                 connectionConfig = configNode.getConnectionConfig(msg);
-                const result = await executeStatement(connectionConfig, sql, msg);
+                const result = await executeStatement(connectionConfig, sql, msg, buildExecutionOptions(dynamicConfig));
                 const uppercaseKeys = msg.uppercaseResultKeys !== undefined ? !!msg.uppercaseResultKeys : node.uppercaseresultkeys;
                 sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, uppercaseKeys, send);
 

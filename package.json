@@ -4,7 +4,7 @@
   "description": "Node-RED GBase database node based on ODBC.",
   "main": "gbase.js",
   "scripts": {
-    "test": "node --check gbase.js"
+    "test": "node --check gbase.js && node --test test/*.test.js"
   },
   "repository": {
     "type": "git",

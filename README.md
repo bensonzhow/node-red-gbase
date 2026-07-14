@@ -31,6 +31,15 @@ const result = await statement.execute();
 
 Dynamic connection configs are supported with `msg.gbaseConfig`, `msg.odbcConfig`, `msg.dbConfig`, or compatible `msg.oracleConfig`.
 
+Set `supportsInsertAll: true` in the dynamic config when the target GBase 8s version supports Oracle-mode `INSERT ALL`. The node sets `SQLMODE` to `ORACLE` on that connection and executes the original statement. When the option is `false` or omitted, the same Oracle-style input is converted to `INSERT ... SELECT ... UNION ALL`; callers do not need to change their SQL, numbered parameters, or payload.
+
+```js
+msg.oracleConfig = {
+    connectionString: "DSN=localdb",
+    supportsInsertAll: true
+};
+```
+
 Result field names are uppercased by default to match the existing Oracle node output, so a GBase row like `{ tabid: 1, tabname: "systables" }` is sent as `{ TABID: 1, TABNAME: "systables" }`.
 
 Bind parameters are normalized before calling ODBC:
@@ -49,7 +58,12 @@ If the GBase ODBC driver rejects parameter binding with `HY003 Invalid applicati
 
 If prepared-statement execution fails with `22001 String data right truncation`, the node also tries the same inline-literal fallback with `connection.query()`. The message will include `msg.gbaseExecuteFallback = true` and `msg.gbaseBindFallbackSql`. If that fallback also fails, compare `msg.gbaseStringParamLengths` with the target table column sizes.
 
-For Oracle compatibility, `INSERT ALL ... INTO ... VALUES ... SELECT 1 FROM DUAL` is automatically rewritten before execution. A single-target statement becomes one `INSERT INTO ... VALUES ...`; a multi-target statement is split into multiple `INSERT INTO ... VALUES ...` statements and executed sequentially on the same connection. The message will include `msg.gbaseSqlTransformed = true`, `msg.gbaseOriginalSql`, `msg.gbasePreparedSql`, and `msg.gbaseMultiStatementCount` for multi-target statements.
+For Oracle compatibility, `INSERT ALL ... INTO ... VALUES ... SELECT 1 FROM DUAL` supports two modes selected by the dynamic connection config:
+
+- `supportsInsertAll: true`: set the connection to Oracle SQL mode and execute the original `INSERT ALL` natively.
+- `supportsInsertAll: false` or omitted: group rows by target table/column list and convert each group to one `INSERT ... SELECT ... UNION ALL` statement. Multiple target groups run in one transaction.
+
+The existing Oracle input shape (`:1`, `:2`, ..., plus `msg.payload`/`msg.bindVars`) is unchanged. Debug messages include `msg.gbaseInsertAllMode` (`native` or `union-all`), `msg.gbaseSqlTransformed`, `msg.gbaseOriginalSql`, `msg.gbasePreparedSql`, and `msg.gbaseMultiStatementCount`.
 
 Example with your DSN:
 
