@@ -5,6 +5,7 @@ const test = require("node:test");
 const Module = require("node:module");
 
 const calls = [];
+let executeFailures = 0;
 const mockOdbc = {
     async connect() {
         calls.push(["connect"]);
@@ -14,7 +15,18 @@ const mockOdbc = {
                 return {
                     async prepare(sql) { calls.push(["prepare", sql]); },
                     async bind(params) { calls.push(["bind", params]); },
-                    async execute() { calls.push(["execute"]); const result = []; result.count = 2; return result; },
+                    async execute() {
+                        calls.push(["execute"]);
+                        if (executeFailures > 0) {
+                            executeFailures -= 1;
+                            const err = new Error("Could not do a physical-order read to fetch next row");
+                            err.odbcErrors = [{ state: "HY000", code: -244, message: err.message }];
+                            throw err;
+                        }
+                        const result = [];
+                        result.count = 2;
+                        return result;
+                    },
                     async close() { calls.push(["statement.close"]); }
                 };
             },
@@ -108,4 +120,28 @@ test("groups different INSERT ALL targets in one transaction", async function ()
     assert.equal(calls.filter(function (call) { return call[0] === "execute"; }).length, 2);
     assert.equal(calls.filter(function (call) { return call[0] === "begin"; }).length, 1);
     assert.equal(calls.filter(function (call) { return call[0] === "commit"; }).length, 1);
+});
+
+test("retries a safe DELETE after a physical-order read error", async function () {
+    calls.length = 0;
+    executeFailures = 1;
+    const NodeConstructor = registeredTypes.zgbaseodbcdb;
+    const node = new NodeConstructor({ resultaction: "none" });
+    const msg = {
+        oracleConfig: {
+            connectionString: "DSN=testdb",
+            physicalReadRetryCount: 2,
+            physicalReadRetryDelayMs: 0
+        },
+        query: "DELETE FROM mt_storage WHERE bar_code IN (:1,:2)",
+        payload: ["a", "b"]
+    };
+
+    await new Promise(function (resolve, reject) {
+        node._handlers.input(msg, function () {}, function (err) { err ? reject(err) : resolve(); });
+    });
+
+    assert.equal(msg.gbasePhysicalReadRetries, 1);
+    assert.equal(calls.filter(function (call) { return call[0] === "execute"; }).length, 2);
+    assert.equal(calls.filter(function (call) { return call[0] === "connect"; }).length, 2);
 });

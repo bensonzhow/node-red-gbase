@@ -3,6 +3,7 @@ module.exports = function (RED) {
 
     let odbc;
     let odbcLoadError;
+    const executionQueues = new Map();
 
     function safeRequireOdbc() {
         try {
@@ -69,7 +70,22 @@ module.exports = function (RED) {
                 "Use a BYTE/VARBINARY-compatible column for direct ODBC Buffer binding, or write the BLOB through GBase LO APIs."
             );
         }
+        if (isPhysicalOrderReadError(err)) {
+            parts.push(
+                "hint=GBase failed during a physical-order table read. Check the matching predicate index and server ISAM log; " +
+                "serialize concurrent writes or enable safe physical-read retries for DELETE/SELECT operations."
+            );
+        }
         return parts.join(" | ");
+    }
+
+    function isPhysicalOrderReadError(err) {
+        const message = String(err && err.message ? err.message : err);
+        return /Could not do a physical-order read|-244/i.test(message) ||
+            !!(err && Array.isArray(err.odbcErrors) && err.odbcErrors.some(function (odbcError) {
+                return String(odbcError.code) === "-244" ||
+                    /Could not do a physical-order read/i.test(String(odbcError.message || ""));
+            }));
     }
 
     function isInvalidLargeObjectError(err) {
@@ -219,7 +235,10 @@ module.exports = function (RED) {
     function buildExecutionOptions(dynamicConfig) {
         const config = dynamicConfig || {};
         return {
-            supportsInsertAll: toBoolean(config.supportsInsertAll, false)
+            supportsInsertAll: toBoolean(config.supportsInsertAll, false),
+            serializeOperations: toBoolean(config.serializeOperations, false),
+            physicalReadRetryCount: Math.max(0, Math.min(10, toNumber(config.physicalReadRetryCount, 0))),
+            physicalReadRetryDelayMs: Math.max(0, toNumber(config.physicalReadRetryDelayMs, 250))
         };
     }
 
@@ -728,6 +747,59 @@ module.exports = function (RED) {
         }
     }
 
+    function isSafePhysicalReadRetrySql(sql) {
+        return /^\s*(DELETE|SELECT)\b/i.test(String(sql || ""));
+    }
+
+    function waitMilliseconds(milliseconds) {
+        return new Promise(function (resolve) {
+            setTimeout(resolve, milliseconds);
+        });
+    }
+
+    async function runSerialized(queueKey, task) {
+        const previous = executionQueues.get(queueKey) || Promise.resolve();
+        const current = previous.catch(function () {
+            // A failed operation must not block the next queued operation.
+        }).then(task);
+        executionQueues.set(queueKey, current);
+        try {
+            return await current;
+        } finally {
+            if (executionQueues.get(queueKey) === current) {
+                executionQueues.delete(queueKey);
+            }
+        }
+    }
+
+    async function executeWithPolicy(connectionConfig, sql, msg, executionOptions) {
+        const options = executionOptions || {};
+        delete msg.gbasePhysicalReadRetries;
+
+        const executeWithRetry = async function () {
+            let retryCount = 0;
+            while (true) {
+                try {
+                    return await executeStatement(connectionConfig, sql, msg, options);
+                } catch (err) {
+                    if (!isPhysicalOrderReadError(err) ||
+                        !isSafePhysicalReadRetrySql(sql) ||
+                        retryCount >= options.physicalReadRetryCount) {
+                        throw err;
+                    }
+                    retryCount += 1;
+                    msg.gbasePhysicalReadRetries = retryCount;
+                    await waitMilliseconds(options.physicalReadRetryDelayMs * retryCount);
+                }
+            }
+        };
+
+        if (!options.serializeOperations) {
+            return executeWithRetry();
+        }
+        return runSerialized(connectionConfig.connectionString, executeWithRetry);
+    }
+
     function normalizeResultValue(value) {
         if (value instanceof ArrayBuffer) {
             return Buffer.from(value);
@@ -849,7 +921,7 @@ module.exports = function (RED) {
                 node.status({ fill: "blue", shape: "dot", text: "running" });
                 const dynamicConfig = pickDynamicConfig(msg);
                 connectionConfig = buildConnectionConfig(node, dynamicConfig);
-                const result = await executeStatement(connectionConfig, sql, msg, buildExecutionOptions(dynamicConfig));
+                const result = await executeWithPolicy(connectionConfig, sql, msg, buildExecutionOptions(dynamicConfig));
                 const uppercaseKeys = msg.uppercaseResultKeys !== undefined ? !!msg.uppercaseResultKeys : node.uppercaseresultkeys;
                 sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, uppercaseKeys, send);
                 node.status({ fill: "green", shape: "dot", text: "ok" });
@@ -921,7 +993,7 @@ module.exports = function (RED) {
 
                 const dynamicConfig = pickDynamicConfig(msg);
                 connectionConfig = configNode.getConnectionConfig(msg);
-                const result = await executeStatement(connectionConfig, sql, msg, buildExecutionOptions(dynamicConfig));
+                const result = await executeWithPolicy(connectionConfig, sql, msg, buildExecutionOptions(dynamicConfig));
                 const uppercaseKeys = msg.uppercaseResultKeys !== undefined ? !!msg.uppercaseResultKeys : node.uppercaseresultkeys;
                 sendResult(RED, msg, result, msg.resultAction || node.resultaction, msg.resultSetLimit || node.resultlimit, uppercaseKeys, send);
 

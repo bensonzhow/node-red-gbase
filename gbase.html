@@ -168,6 +168,6 @@
         <dt>bindVars <span class="property-type">array | object</span></dt>
         <dd>Explicit bind values. Oracle input objects with a <code>val</code> property are accepted.</dd>
         <dt>gbaseConfig <span class="property-type">object</span></dt>
-        <dd>Optional dynamic config. For your Windows DSN case, use <code>{ dsn: "testdb" }</code>. Set <code>supportsInsertAll: true</code> to execute Oracle-mode <code>INSERT ALL</code> natively; otherwise it is converted to <code>INSERT ... SELECT ... UNION ALL</code>. <code>odbcConfig</code>, <code>dbConfig</code>, and compatible <code>oracleConfig</code> are also accepted.</dd>
+        <dd>Optional dynamic config. For your Windows DSN case, use <code>{ dsn: "testdb" }</code>. Set <code>supportsInsertAll: true</code> to execute Oracle-mode <code>INSERT ALL</code> natively; otherwise it is converted to <code>INSERT ... SELECT ... UNION ALL</code>. Use <code>serializeOperations: true</code> to queue concurrent operations for the same connection, and <code>physicalReadRetryCount</code>/<code>physicalReadRetryDelayMs</code> for safe <code>-244</code> retries on DELETE/SELECT. <code>odbcConfig</code>, <code>dbConfig</code>, and compatible <code>oracleConfig</code> are also accepted.</dd>
     </dl>
 </script>

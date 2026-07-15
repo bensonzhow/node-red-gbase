@@ -36,9 +36,14 @@ Set `supportsInsertAll: true` in the dynamic config when the target GBase 8s ver
 ```js
 msg.oracleConfig = {
     connectionString: "DSN=localdb",
-    supportsInsertAll: true
+    supportsInsertAll: true,
+    serializeOperations: true,
+    physicalReadRetryCount: 2,
+    physicalReadRetryDelayMs: 250
 };
 ```
+
+`serializeOperations` queues operations sharing the same effective connection string inside this Node-RED runtime, which prevents overlapping writes from separate messages. `physicalReadRetryCount` retries only `DELETE` and `SELECT` statements that fail with GBase `-244` physical-order-read errors; `INSERT` and `UPDATE` are never automatically replayed because their commit outcome may be ambiguous. Retry delays use linear backoff (`delay × attempt`) and the completed retry count is exposed as `msg.gbasePhysicalReadRetries`.
 
 Result field names are uppercased by default to match the existing Oracle node output, so a GBase row like `{ tabid: 1, tabname: "systables" }` is sent as `{ TABID: 1, TABNAME: "systables" }`.
 
